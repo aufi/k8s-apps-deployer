@@ -86,7 +86,7 @@ spec:
               command:
                 - /bin/sh
                 - -ec
-                - mysqladmin ping -uroot -p"$MYSQL_ROOT_PASSWORD"
+                - mysql -h 127.0.0.1 -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE" -e "SELECT 1"
             initialDelaySeconds: 15
             periodSeconds: 5
           volumeMounts:

@@ -25,6 +25,7 @@
     host: "{{ server }}"
     api_key: "{{ token }}"
     verify_ssl: "{{ verify_ssl }}"
+  no_log: true
 - name: Create MySQL service
   k8s:
     state: present
@@ -75,7 +76,7 @@
     pod: "{{ pod_name }}"
     container: mysql
     command: >-
-      /bin/sh -ec "mysql -uroot {{ database_name }} -e
+      /bin/sh -ec "mysql -uroot -p\"$MYSQL_ROOT_PASSWORD\" {{ database_name }} -e
       \"CREATE TABLE IF NOT EXISTS orders (order_id VARCHAR(32) PRIMARY KEY, customer VARCHAR(64) NOT NULL,
       amount_cents INT NOT NULL, status VARCHAR(32) NOT NULL); INSERT INTO orders (order_id, customer,
       amount_cents, status) VALUES ('order-1001', 'customer-a', 1299, 'pending'), ('order-1002',

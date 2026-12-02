@@ -28,7 +28,7 @@
     pod: "{{ pod_name }}"
     container: mysql
     command: >-
-      /bin/sh -ec "mysql -N -uroot {{ database_name }} -e
+      /bin/sh -ec "mysql -N -uroot -p\"$MYSQL_ROOT_PASSWORD\" {{ database_name }} -e
       \"SELECT COUNT(*), MD5(GROUP_CONCAT(CONCAT(order_id, ':', customer, ':', amount_cents, ':', status)
       ORDER BY order_id SEPARATOR ',')) FROM orders WHERE order_id IN ('order-1001', 'order-1002', 'order-1003');\""
   register: orders_result
@@ -47,7 +47,7 @@
     pod: "{{ pod_name }}"
     container: mysql
     command: >-
-      /bin/sh -ec "mysql -N -uroot {{ database_name }} -e
+      /bin/sh -ec "mysql -N -h 127.0.0.1 -u\"$MYSQL_USER\" -p\"$MYSQL_PASSWORD\" \"$MYSQL_DATABASE\" -e
       \"INSERT INTO orders (order_id, customer, amount_cents, status) VALUES ('order-validation',
       'migration-check', 1, 'validated') ON DUPLICATE KEY UPDATE status=VALUES(status); SELECT status
       FROM orders WHERE order_id='order-validation';\""
