@@ -1,0 +1,177 @@
+apiVersion: v1
+kind: Secret
+metadata: {name: {{ app_name }}, namespace: {{ namespace }}}
+type: Opaque
+stringData:
+  database: {{ database_name | to_json }}
+  username: {{ database_user | to_json }}
+  password: {{ database_password | to_json }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: {{ app_name }}-api, namespace: {{ namespace }}}
+data:
+  server.py: |
+    import json
+    import subprocess
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    def query(sql):
+        result = subprocess.run(
+            ["psql", "-tA", "-v", "ON_ERROR_STOP=1", "-c", sql],
+            text=True, capture_output=True, check=True)
+        return result.stdout.strip()
+
+    class Handler(BaseHTTPRequestHandler):
+        def respond(self, status, body):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def do_GET(self):
+            if self.path == "/healthz":
+                query("SELECT 1")
+                return self.respond(200, {"status": "ok"})
+            if self.path == "/orders":
+                value = query("SELECT count(*) || '|' || md5(string_agg(order_id || ':' || customer || ':' || amount_cents || ':' || status, ',' ORDER BY order_id)) FROM orders WHERE order_id IN ('order-1001','order-1002','order-1003')")
+                count, digest = value.split("|")
+                return self.respond(200, {"count": int(count), "digest": digest})
+            return self.respond(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path != "/orders/validation":
+                return self.respond(404, {"error": "not found"})
+            status = query("WITH upsert AS (INSERT INTO orders VALUES ('order-validation','migration-check',1,'validated') ON CONFLICT (order_id) DO UPDATE SET status = EXCLUDED.status RETURNING status) SELECT status FROM upsert")
+            return self.respond(200, {"status": status})
+
+    HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+---
+apiVersion: v1
+kind: Service
+metadata: {name: {{ app_name }}-postgresql, namespace: {{ namespace }}}
+spec:
+  clusterIP: None
+  selector: {app: {{ app_name }}-postgresql}
+  ports: [{name: postgresql, port: 5432}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: {{ app_name }}-postgresql, namespace: {{ namespace }}}
+spec:
+  serviceName: {{ app_name }}-postgresql
+  replicas: 1
+  selector: {matchLabels: {app: {{ app_name }}-postgresql}}
+  template:
+    metadata: {labels: {app: {{ app_name }}-postgresql}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+      - name: postgresql
+        image: {{ postgres_image }}
+        ports: [{name: postgresql, containerPort: 5432}]
+        env:
+        - {name: POSTGRESQL_DATABASE, valueFrom: {secretKeyRef: {name: {{ app_name }}, key: database}}}
+        - {name: POSTGRESQL_USER, valueFrom: {secretKeyRef: {name: {{ app_name }}, key: username}}}
+        - {name: POSTGRESQL_PASSWORD, valueFrom: {secretKeyRef: {name: {{ app_name }}, key: password}}}
+        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+        readinessProbe:
+          exec: {command: [/bin/sh, -ec, 'pg_isready -U "$POSTGRESQL_USER" -d "$POSTGRESQL_DATABASE"']}
+        volumeMounts: [{name: data, mountPath: /var/lib/pgsql/data}]
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [{{ access_mode }}]
+{% if storage_class | length > 0 %}
+      storageClassName: {{ storage_class }}
+{% endif %}
+      resources: {requests: {storage: {{ storage_size }}}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: {{ app_name }}-api, namespace: {{ namespace }}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: {{ app_name }}-api}}
+  template:
+    metadata: {labels: {app: {{ app_name }}-api}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+      - name: orders-api
+        image: {{ postgres_image }}
+        command: [python3, /opt/orders-api/server.py]
+        ports: [{name: http, containerPort: 8080}]
+        env:
+        - {name: PGHOST, value: {{ app_name }}-postgresql}
+        - {name: PGDATABASE, valueFrom: {secretKeyRef: {name: {{ app_name }}, key: database}}}
+        - {name: PGUSER, valueFrom: {secretKeyRef: {name: {{ app_name }}, key: username}}}
+        - {name: PGPASSWORD, valueFrom: {secretKeyRef: {name: {{ app_name }}, key: password}}}
+        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+        readinessProbe:
+          httpGet: {path: /healthz, port: http}
+        volumeMounts: [{name: api-code, mountPath: /opt/orders-api, readOnly: true}]
+      volumes:
+      - name: api-code
+        configMap: {name: {{ app_name }}-api}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: {{ app_name }}-api, namespace: {{ namespace }}}
+spec:
+  selector: {app: {{ app_name }}-api}
+  ports: [{name: http, port: 80, targetPort: http}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: {{ app_name }}, namespace: {{ namespace }}}
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: {{ app_name }}.test
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend: {service: {name: {{ app_name }}-api, port: {name: http}}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: {{ app_name }}-default-deny, namespace: {{ namespace }}}
+spec: {podSelector: {}, policyTypes: [Ingress, Egress]}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: {{ app_name }}-database, namespace: {{ namespace }}}
+spec:
+  podSelector: {matchLabels: {app: {{ app_name }}-postgresql}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from: [{podSelector: {matchLabels: {app: {{ app_name }}-api}}}]
+    ports: [{protocol: TCP, port: 5432}]
+  egress:
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+      podSelector: {matchLabels: {k8s-app: kube-dns}}
+    ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: {{ app_name }}-api, namespace: {{ namespace }}}
+spec:
+  podSelector: {matchLabels: {app: {{ app_name }}-api}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}
+      podSelector: {matchLabels: {app.kubernetes.io/name: ingress-nginx}}
+    ports: [{protocol: TCP, port: 8080}]
+  egress:
+  - to: [{podSelector: {matchLabels: {app: {{ app_name }}-postgresql}}}]
+    ports: [{protocol: TCP, port: 5432}]
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+      podSelector: {matchLabels: {k8s-app: kube-dns}}
+    ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]

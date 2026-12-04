@@ -1,0 +1,70 @@
+---
+- name: Verify NetworkPolicies exist
+  k8s_info:
+    kind: NetworkPolicy
+    namespace: "{{ namespace }}"
+    host: "{{ server }}"
+    api_key: "{{ token }}"
+    verify_ssl: "{{ verify_ssl }}"
+  register: network_policies
+
+- name: Assert network isolation policies are present
+  assert:
+    that:
+      - network_policies.resources | selectattr('metadata.name', 'equalto', app_name ~ '-default-deny') | list | length == 1
+      - network_policies.resources | selectattr('metadata.name', 'equalto', app_name ~ '-database') | list | length == 1
+      - network_policies.resources | selectattr('metadata.name', 'equalto', app_name ~ '-api') | list | length == 1
+
+- name: Wait for orders API to be ready
+  k8s_info:
+    kind: Pod
+    namespace: "{{ namespace }}"
+    label_selectors: ["app={{ app_name }}-api"]
+    host: "{{ server }}"
+    api_key: "{{ token }}"
+    verify_ssl: "{{ verify_ssl }}"
+  register: api_pod
+  until: >-
+    api_pod.resources | length == 1 and
+    api_pod.resources[0].status.containerStatuses[0].ready | default(false)
+  retries: 30
+  delay: 10
+
+- name: Verify persisted order data through orders API
+  kubernetes.core.k8s_exec:
+    host: "{{ server }}"
+    api_key: "{{ token }}"
+    verify_ssl: "{{ verify_ssl }}"
+    namespace: "{{ namespace }}"
+    pod: "{{ api_pod.resources[0].metadata.name }}"
+    container: orders-api
+    command: >-
+      python3 -c "from urllib.request import urlopen; print(urlopen('http://127.0.0.1:8080/orders').read().decode())"
+  register: orders_result
+  changed_when: false
+
+- name: Assert expected orders data exists
+  assert:
+    that:
+      - orders_result.rc == 0
+      - >-
+        orders_result.stdout | trim == '{"count": 3, "digest": "8fb16c39faf6e3b2b3ab00c1af2c0798"}'
+
+- name: Verify orders API can write and read data
+  kubernetes.core.k8s_exec:
+    host: "{{ server }}"
+    api_key: "{{ token }}"
+    verify_ssl: "{{ verify_ssl }}"
+    namespace: "{{ namespace }}"
+    pod: "{{ api_pod.resources[0].metadata.name }}"
+    container: orders-api
+    command: >-
+      python3 -c "from urllib.request import Request, urlopen; print(urlopen(Request('http://127.0.0.1:8080/orders/validation', method='POST')).read().decode())"
+  register: write_result
+  changed_when: false
+
+- assert:
+    that:
+      - write_result.rc == 0
+      - >-
+        write_result.stdout | trim == '{"status": "validated"}'
