@@ -21,7 +21,9 @@
     namespace: "{{ namespace }}"
     pod: "{{ app_name }}-postgresql-0"
     container: postgresql
-    command: /bin/sh -ec 'psql -tA -U "$POSTGRESQL_USER" -d "$POSTGRESQL_DATABASE" -c "SELECT count(*) FROM ledger WHERE entry_id IN (''ledger-1001'',''ledger-1002'',''ledger-1003'');"'
+    command: >-
+      /bin/sh -ec "psql -tA -v ON_ERROR_STOP=1 -U \"$POSTGRESQL_USER\" -d \"$POSTGRESQL_DATABASE\"
+      -c \"SELECT count(*) FROM ledger WHERE entry_id IN ('ledger-1001', 'ledger-1002', 'ledger-1003');\""
   register: ledger_count
   changed_when: false
 - assert:
