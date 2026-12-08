@@ -2,11 +2,11 @@
 
 This role adapts the [Microsoft all-in-one manifest](https://github.com/Azure-Samples/aks-store-demo/blob/ee37ec8ce8600159450d0dc6010f74efa340c6fd/aks-store-all-in-one.yaml) under the [MIT license](LICENSE.upstream). It runs the storefront, admin UI, order, product and makeline services, RabbitMQ, and DocumentDB. The application images are version 2.2.0, RabbitMQ is 4.3.2, and DocumentDB is `pg17-0.112.0`. Image digests are in `vars/main.yml`.
 
-This is an AKS source workload for migration tests. The `store-front` Service always uses `type: LoadBalancer` and `service.beta.kubernetes.io/azure-load-balancer-internal: "true"`. Deployment requires an assigned load balancer IP, and validation requires HTTP access through that IP. All other services stay `ClusterIP`. There are no PVCs. The test verifies that orders reach the database while the application is running; orders are not expected to survive migration. The role does not use the upstream traffic generators or require managed Azure databases, an ingress add-on, or an Azure identity for the application.
+This is an AKS source workload for migration tests. The `store-front` Service always uses `type: LoadBalancer` and `service.beta.kubernetes.io/azure-load-balancer-internal: "true"`. Deployment requires an assigned load balancer IP, and validation checks HTTP access through that IP from inside the cluster. All other services stay `ClusterIP`. There are no PVCs. The test verifies that orders reach the database while the application is running; orders are not expected to survive migration. The role does not use the upstream traffic generators or require managed Azure databases, an ingress add-on, or an Azure identity for the application.
 
 ## Deploy and validate on AKS
 
-Use a dedicated namespace on an AKS cluster with Linux nodes and access to GHCR, Docker Hub, and `registry.access.redhat.com` for the Python validation image. The AKS load balancer integration must be able to provision an internal frontend on the cluster network. Run `k8sdeploy validate` from a host with routing to the chosen subnet and access to the Kubernetes API. The caller needs to manage this role's resources, create and delete validation Jobs, and read Pods and their logs. Use `non_admin_user: true` with an existing namespace if the caller cannot create namespaces.
+Use a dedicated namespace on an AKS cluster with Linux nodes and access to GHCR, Docker Hub, and `registry.access.redhat.com` for the Python validation image. The AKS load balancer integration must be able to provision an internal frontend on the cluster network. The caller needs access to the Kubernetes API, permission to manage this role's resources and validation Jobs, and permission to read Pods and their logs. Use `non_admin_user: true` with an existing namespace if the caller cannot create namespaces.
 
 ```bash
 export KUBECONFIG="$HOME/.kube/config"
@@ -21,9 +21,16 @@ k8sdeploy --context "$CONTEXT" validate aks-store-demo -n "$NAMESPACE"
 
 Keep the same passwords in the environment for repeat deployments. To change them, remove the demo and deploy again. RabbitMQ and DocumentDB use credentials from a Kubernetes Secret. The DocumentDB connection accepts the local demo server's self-signed certificate.
 
-Validation first fetches the catalog through the assigned load balancer IP from the Ansible runner without a proxy. A temporary Python Job then sends one synthetic order through the in-cluster storefront and waits for the makeline API to return its ID and matching items from DocumentDB. The product service seeds the catalog on startup.
+Validation runs a temporary Job that fetches the catalog through the assigned load balancer IP without a proxy. A second Job sends one synthetic order through the in-cluster storefront and waits for the makeline API to return its ID and matching items from DocumentDB. The product service seeds the catalog on startup.
 
-For the exposure check, record the internal frontend and subnet from Azure and verify that the storefront is unreachable from a test client without private network access. Kubernetes reporting an IP and a successful request from the runner establish reachability from that runner. Record the AKS version, network profile, node OS and architecture, and the result of both client checks with the run.
+To also check reachability from the Ansible runner, run validation from a host that can route to the private frontend:
+
+```bash
+k8sdeploy --context "$CONTEXT" validate aks-store-demo -n "$NAMESPACE" \
+  -e '{"aks_store_validate_from_runner": true}'
+```
+
+For the exposure check, record the internal frontend and subnet from Azure and verify that the storefront is unreachable from a test client without private network access. Record the AKS version, network profile, node OS and architecture, and the results of the client checks with the run.
 
 If the load balancer IP stays pending, inspect the `store-front` Service events with `kubectl --context "$CONTEXT" -n "$NAMESPACE" describe svc store-front`.
 
@@ -54,4 +61,6 @@ Removal deletes the named application resources and leaves the namespace. After 
 
 ## Verification status
 
-The Python Job verified order readback on kind with Kubernetes v1.35.0. With the storefront stopped, it reported a connection failure. Ansible removed the Job in both cases. Azure provisioning, private endpoint access, AKS export, and OpenShift runtime checks still need the corresponding clusters.
+Deploy, validate, and remove passed on AKS v1.34.12. The Jobs read the catalog through the internal load balancer and verified order readback from DocumentDB. The optional runner check timed out from a host that could reach the Kubernetes API but not the internal frontend.
+
+Order readback also passed on kind with Kubernetes v1.35.0. With the storefront stopped, the Job reported a connection failure. Ansible removed the Job in both cases. AKS export and OpenShift runtime checks are pending.

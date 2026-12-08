@@ -1,5 +1,5 @@
 ---
-- name: Start Python order validation Job
+- name: "Start {{ aks_store_validation_check | lower }} validation Job"
   kubernetes.core.k8s:
     state: present
     namespace: "{{ namespace }}"
@@ -23,11 +23,10 @@
               seccompProfile:
                 type: RuntimeDefault
             containers:
-              - name: validate-order
+              - name: validate
                 image: "{{ aks_store_validation_image }}"
                 command: [python, -c]
-                args:
-                  - "{{ lookup('ansible.builtin.file', 'validate-order.py') }}"
+                args: "{{ [lookup('ansible.builtin.file', aks_store_validation_script)] + (aks_store_validation_args | default([])) }}"
                 securityContext:
                   allowPrivilegeEscalation: false
                   capabilities:
@@ -41,11 +40,11 @@
                     memory: 64Mi
   register: aks_store_validation_job
 
-- name: Check the result of the order validation Job
+- name: "Check the result of the {{ aks_store_validation_check | lower }} validation Job"
   vars:
     aks_store_validation_job_name: "{{ aks_store_validation_job.result.metadata.name }}"
   block:
-    - name: Wait for the order validation Job to finish
+    - name: "Wait for the {{ aks_store_validation_check | lower }} validation Job to finish"
       kubernetes.core.k8s_info:
         api_version: batch/v1
         kind: Job
@@ -59,7 +58,7 @@
       retries: 45
       delay: 5
 
-    - name: Read the order validation log
+    - name: "Read the {{ aks_store_validation_check | lower }} validation log"
       kubernetes.core.k8s_log:
         api_version: batch/v1
         kind: Job
@@ -67,13 +66,13 @@
         namespace: "{{ namespace }}"
       register: aks_store_validation_log
 
-    - name: Report the order validation result
+    - name: "Report the {{ aks_store_validation_check | lower }} validation result"
       ansible.builtin.assert:
         that: (aks_store_job_status.resources[0].status.succeeded | default(0) | int) == 1
         success_msg: "{{ aks_store_validation_log.log | trim }}"
-        fail_msg: "Order validation failed: {{ aks_store_validation_log.log | trim }}"
+        fail_msg: "{{ aks_store_validation_check }} validation failed: {{ aks_store_validation_log.log | trim }}"
   always:
-    - name: Delete the order validation Job
+    - name: "Delete the {{ aks_store_validation_check | lower }} validation Job"
       kubernetes.core.k8s:
         state: absent
         api_version: batch/v1

@@ -1,5 +1,6 @@
 ---
 aks_store_validation_image: registry.access.redhat.com/ubi9/python-311@sha256:a0bdb55576fc5b8d6704279307817828ef027e1065533ceba133fe9516003a6c
+aks_store_catalog_url: "http://{{ (aks_store_lb.resources[0].status.loadBalancer.ingress | selectattr('ip', 'defined') | first).ip }}/api/products"
 
 aks_store_workloads:
   - name: documentdb
