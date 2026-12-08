@@ -167,6 +167,8 @@ README.md              # Prerequisites, variables, and expected behavior.
 - Document required operators, permissions, storage modes, and target-cluster
   prerequisites in the role's README. Migration-specific roles may include
   separate target prerequisites.
+- For OpenShift migration fixtures, follow the
+  [migration fixture README standard](docs/migration-fixture-readme.md).
 
 ## Verify changes
 
