@@ -2,6 +2,7 @@
 
 import json
 import sys
+from http.client import HTTPException
 from time import sleep
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
@@ -24,7 +25,7 @@ def validate(url):
                 products = json.load(response)
             if not isinstance(products, list) or not products:
                 raise ValueError("Catalog is empty or invalid")
-        except (URLError, TimeoutError, ValueError) as error:
+        except (HTTPException, URLError, TimeoutError, ValueError) as error:
             if attempt == 11:
                 sys.exit(f"Could not read the catalog at {url}: {error}")
             sleep(5)
