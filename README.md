@@ -208,6 +208,8 @@ To add a new application, create a new Ansible role in `src/k8sdeployer/ansible/
 
 3. Use the `k8s` Ansible module for all Kubernetes/OpenShift operations to ensure compatibility with both platforms.
 
+For applications used to test migration to OpenShift, follow the [migration fixture README standard](docs/migration-fixture-readme.md).
+
 ## Differences from oadp-apps-deployer
 
 This project is a simplified version with the following improvements:
