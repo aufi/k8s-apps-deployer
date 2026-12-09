@@ -2,7 +2,7 @@
 
 ## Migration scenario
 
-[Crane #1138](https://github.com/migtools/crane/issues/1138) / [AKS-13](https://github.com/aufi/move-crane/blob/main/notes/xKS/AKS.md#validation-backlog): two StatefulSet replicas on different AKS nodes mount the same SMB share through one dynamically provisioned `ReadWriteMany` filesystem PVC. Both replicas must read each other's files. The file contents and shared read-write behavior must survive the move. The target provisions its own volume; it does not need Azure Files or identical SMB ownership and mode bits.
+[Crane #1138](https://github.com/migtools/crane/issues/1138) / [AKS-13](https://github.com/aufi/move-crane/blob/main/notes/xKS/AKS.md#validation-backlog): two StatefulSet replicas on different AKS nodes mount the same SMB share through one dynamically provisioned `ReadWriteMany` filesystem PVC. Both replicas must read each other's files. The file contents and cross-node read-write behavior must survive the move to a separately provisioned target volume. Without a mapping, the rendered PVC still requests `azurefile-csi` and will not bind on a target that lacks that class. The target does not need Azure Files or identical SMB ownership and mode bits.
 
 ## Prerequisites
 
@@ -50,7 +50,9 @@ crane transform KubernetesPlugin OpenShiftPlugin \
 crane apply --transform-dir transform-rwx --output-dir rendered-rwx --skip-cluster-scoped
 ```
 
-`crane apply` here renders local YAML. Review `rendered-rwx/output.yaml` before applying anything to OpenShift. Use the target namespace in the manifests and make the edits in [the diff](evidence/target.patch), substituting the administrator's target class for `TARGET_RWX_CLASS`. Keep the claim name `aks-azurefiles-rwx` and create that PVC separately on the target. Keep the target workload stopped until the copy finishes. If the target class uses `WaitForFirstConsumer`, let the target transfer pod mount the claim to trigger provisioning.
+`crane apply` here renders local YAML. Review `rendered-rwx/output.yaml` before applying anything to OpenShift. Set `dst` to the OpenShift context, `target_ns` to the dedicated target namespace, and `target_class` to the administrator-provided RWX filesystem class. For the transfer, both contexts must be in the active kubeconfig. Create the target namespace before starting the transfer. The target administrator must make the OpenShift Route reachable from the AKS transfer pod. Check DNS and network reachability from AKS to the target apps domain before the copy.
+
+Use the target namespace and the StatefulSet identity edits in [the diff](evidence/target.patch) when preparing the Service and StatefulSet. Leave the rendered PVC out of the workload apply: `crane transfer-pvc` creates the target claim with the same name and the class specified on the command line. If that class uses `WaitForFirstConsumer`, the target transfer pod triggers provisioning when it mounts the claim.
 
 Export before scaling down so the rendered StatefulSet keeps its two replicas. Stop fixture writes and wait for both source pods to terminate before the final copy:
 
@@ -60,16 +62,27 @@ kubectl --context "$src" -n "$ns" wait --for=delete pod \
   -l app.kubernetes.io/name=aks-azurefiles-rwx --timeout=180s
 ```
 
-Transfer the contents of the source `aks-azurefiles-rwx` PVC to the new target PVC of the same name, using your PVC migration tooling, and preserve the three files at the root. Check that the copy leaves the files readable and the directory writable by the target workload's SCC-assigned identity. Apply the adjusted Service and StatefulSet to the target only after the final copy. Leave the source PVC in place until target verification is complete.
+After both source pods exit, transfer the claim with `crane transfer-pvc` over an OpenShift Route:
+
+```bash
+crane transfer-pvc \
+  --source-context "$src" --destination-context "$dst" \
+  --pvc-namespace "$ns:$target_ns" \
+  --pvc-name aks-azurefiles-rwx:aks-azurefiles-rwx \
+  --dest-storage-class "$target_class" --endpoint route --verify
+oc --context "$dst" -n "$target_ns" get pvc aks-azurefiles-rwx -o wide
+```
+
+The destination keeps the source request size unless you specify `--dest-storage-requests`. Increase it if the target class requires a larger minimum. Confirm the new claim is Bound, uses the chosen class, and is `ReadWriteMany` with volume mode `Filesystem`. If it stays Pending, capture `oc --context "$dst" -n "$target_ns" describe pvc aks-azurefiles-rwx` before changing the mapping. A missing class or a provisioner that cannot provide RWX is a storage prerequisite failure. After a successful copy, apply only the adjusted Service and StatefulSet, for example `oc --context "$dst" -n "$target_ns" apply -f target-workload.yaml` after saving those two objects to that file. Keep the source PVC until target verification is complete.
 
 ## Expected OpenShift changes
 
 | Object and field | Source value or behavior | Expected target | Owner and reason |
 | --- | --- | --- | --- |
-| PVC `spec.storageClassName` | `azurefile-csi` | Explicit compatible target RWX filesystem class | The migration operator chooses the mapping; the source CSI driver may not exist on the target. |
-| PVC `spec.volumeName`, binding annotations and status | Bound to an Azure CSI PV | Absent before provisioning | Crane strips source binding fields. The target controller provisions a separate PV. The source PV and its Azure handle are evidence only. |
+| PVC `spec.storageClassName` | `azurefile-csi`, provisioner `file.csi.azure.com`, SMB | Explicit compatible target RWX filesystem class | Crane can recognize this case from the source class provisioner and protocol (SMB by default) together with the claim's `ReadWriteMany` and `Filesystem` fields. If there is no mapping, Crane should report the missing target RWX class before transfer. The operator chooses the class; the tested render leaves `azurefile-csi` in place. |
+| PVC `spec.volumeName`, binding annotations and status | Bound to an Azure CSI PV | Absent before provisioning | Crane strips source binding fields. The target controller provisions a separate PV. Do not carry over the Azure volume handle or source SMB mount options. |
 | PVC access mode, volume mode and requested size | `ReadWriteMany`, `Filesystem`, `5Gi` | Preserve access and volume mode. Size must fit the data and target class. | Crane preserves the claim requirements. The operator can increase the request for the target class. |
-| StatefulSet `spec.template.spec.securityContext` | Pins UID/GID `1000:1000` | Drop `runAsUser` and `runAsGroup`. Keep `runAsNonRoot` and `RuntimeDefault`. | The tested plugin render leaves these explicit pins in place. Edit them before applying so the default restricted SCC can admit the workload. |
+| StatefulSet `spec.template.spec.securityContext` | Pins UID/GID `1000:1000` | Drop `runAsUser` and `runAsGroup`. Keep `runAsNonRoot` and `RuntimeDefault`. | The tested render leaves the explicit pins in place. This is the same SCC behavior covered by the [fixed-identity PostgreSQL fixture](../xks2ocp-fixed-identity-postgresql/README.md). Apply the identity edit for this storage test. |
 | StatefulSet pod template, Service and PVC references | `fixture` mounts the shared claim; two Linux nodes are required | Preserve mount path, shared claim, headless Service, stable ordinals and hard anti-affinity. | Crane preserves the references. The target administrator provides suitable nodes. |
 
 ## Validate on OpenShift
@@ -109,13 +122,15 @@ On the target, delete the migrated StatefulSet and wait for its pods to leave be
 
 Run on 2026-12-08 with the `aks-azurefiles-rwx` working tree based on `a5c91c4`. The AKS cluster ran Kubernetes `v1.34.12` in East US with two Ubuntu 22.04.5 `amd64` Linux nodes after autoscaling. Azure Files CSI was `v1.34.11-6`. The stock `azurefile-csi` class used `Standard_LRS`, SMB by default, `Immediate` binding, `Delete` reclaim, and `mfsymlinks,actimeo=30,nosharesock`. The backing PV reported `file.csi.azure.com`, `5Gi`, `Filesystem`, and RWX. Both pods saw a `cifs` mount, a `0:0` owner and mode `0777` on the directory and seeded files, and could read and write as `1000:1000`.
 
+Repeated on 2026-12-09 with role commit `2d79f3e` on the AKS cluster from Jenkins build `ocpctl-deploy/59` (Kubernetes `v1.34.12`). The second Linux node joined during deployment. Both replicas shared a Bound `5Gi` RWX claim backed by `file.csi.azure.com`. Seed, read-only and persistence validation passed. Both replacement pods matched both checksums and wrote a new probe as UID `1000`. That run left the claim in `aks-azurefiles-rwx-build59`.
+
 | Stage | Status | Evidence or blocker |
 | --- | --- | --- |
 | AKS deployment and placement | Passed | The first attempt with a short timeout caught `FailedScheduling` while autoscaling. After the second Linux node joined, deploy found both replicas mounted on distinct nodes. Repeat deploy reported zero changes. |
 | Source checksum and persistence checks | Passed | Read-only validation rejected the unseeded claim. Repeated seed reported zero changes. Both replacement pods read both original checksums before each passed a write probe. The [source marker checksum](evidence/source-marker.sha256) also matched in both replacements. |
 | Crane export | Passed | Exported the Service, StatefulSet, and PVC using the allowlist above. |
 | Crane transform and render | Passed | The render dropped source PVC binding, but left the AKS class and explicit UID/GID. See the proposed [manual edits](evidence/target.patch). |
-| Data transfer | Not run | The validated source remains in `aks-azurefiles-rwx-smoke` for a later copy. |
+| Data transfer | Not run | The `crane transfer-pvc` procedure above has not been run for this fixture. The source marker receipt in `evidence/` belongs to the 2026-12-08 run. Create a fresh marker and receipt before transferring from build `59`. |
 | OpenShift admission | Not run | The rendered manifests were not applied to a target. |
 | OpenShift runtime | Not run | Target checksum, placement, metadata and write checks require a completed copy and admitted pods. |
 | Cleanup | Passed | In a separate test namespace, `remove` cleared the workload, Service and claim. A second run reported no changes. The bound PV was gone; the Azure API was not checked separately. |
